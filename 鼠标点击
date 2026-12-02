@@ -1,0 +1,411 @@
+# -*- coding: utf-8 -*-
+"""Windows 鼠标自动点击器（仅依赖 Python 标准库）
+
+用法：在 Windows 10/11 上运行 python 鼠标自动点击器.py，或直接双击本文件。
+F6 开始/停止；F7 捕获当前鼠标坐标；Esc 紧急停止。
+"""
+
+import ctypes
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from ctypes import wintypes
+from tkinter import messagebox, ttk
+
+if sys.platform == "win32":
+    user32 = ctypes.windll.user32
+    try:
+        user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
+    user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
+    user32.mouse_event.restype = None
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
+
+    BUTTON_FLAGS = {
+        "鼠标左键": (0x0002, 0x0004),
+        "鼠标右键": (0x0008, 0x0010),
+        "鼠标中键": (0x0020, 0x0040),
+    }
+    VK_F6, VK_F7, VK_ESCAPE = 0x75, 0x76, 0x1B
+
+
+def cursor_position():
+    p = POINT()
+    if not user32.GetCursorPos(ctypes.byref(p)):
+        raise OSError("无法获取当前鼠标坐标")
+    return int(p.x), int(p.y)
+
+
+def send_click(down_flag, up_flag):
+    user32.mouse_event(down_flag, 0, 0, 0, 0)
+    user32.mouse_event(up_flag, 0, 0, 0, 0)
+
+
+class ClickerApp:
+    BG = "#F4F6FA"
+    WHITE = "#FFFFFF"
+    INK = "#172033"
+    SUB = "#627089"
+    BLUE = "#285DE5"
+    RED = "#B42F41"
+    EDGE = "#DFE5EE"
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("鼠标自动点击器")
+        self.root.geometry("520x690")
+        self.root.minsize(500, 665)
+        self.root.configure(bg=self.BG)
+        self.ui_events = queue.Queue()
+        self.stop_event = None
+        self.worker_thread = None
+        self.hotkey_stop = threading.Event()
+        self.running = False
+        self.total_clicks = 0
+        self.session_clicks = 0
+
+        self.mode_var = tk.StringVar(value="每秒点击次数")
+        self.speed_var = tk.StringVar(value="10")
+        self.count_var = tk.StringVar(value="0")
+        self.delay_var = tk.StringVar(value="3")
+        self.button_var = tk.StringVar(value="鼠标左键")
+        self.position_var = tk.StringVar(value="跟随鼠标当前位置")
+        self.x_var = tk.StringVar(value="500")
+        self.y_var = tk.StringVar(value="350")
+        self.state_var = tk.StringVar(value="就绪 · 按 F6 开始")
+        self.stats_var = tk.StringVar(value="本次 0 次    |    累计 0 次")
+        self.hint_var = tk.StringVar(value="10 次/秒，约每 100 毫秒点击一次")
+        self._build_ui()
+        self._on_speed_changed()
+        self._on_position_changed()
+        self._process_events()
+
+        self.hotkey_thread = threading.Thread(target=self._monitor_hotkeys, daemon=True)
+        self.hotkey_thread.start()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _label(self, parent, text, *, font_size=10, fg=None, bold=False, bg=None):
+        return tk.Label(
+            parent, text=text, bg=bg or self.WHITE, fg=fg or self.INK,
+            font=("Microsoft YaHei UI", font_size, "bold" if bold else "normal"),
+            anchor="w",
+        )
+
+    def _entry(self, parent, variable, width=14):
+        return tk.Entry(
+            parent, textvariable=variable, width=width,
+            font=("Microsoft YaHei UI", 11), bd=1, relief="solid",
+            highlightthickness=1, highlightcolor=self.BLUE,
+            highlightbackground=self.EDGE, bg="#FCFDFF", fg=self.INK,
+        )
+
+    def _card(self, parent):
+        outer = tk.Frame(parent, bg=self.WHITE, highlightbackground=self.EDGE, highlightthickness=1)
+        outer.pack(fill="x", pady=(0, 12))
+        inner = tk.Frame(outer, bg=self.WHITE, padx=17, pady=13)
+        inner.pack(fill="x")
+        return inner
+
+    def _build_ui(self):
+        main = tk.Frame(self.root, bg=self.BG, padx=23, pady=19)
+        main.pack(fill="both", expand=True)
+
+        self._label(main, "自动鼠标点击", font_size=19, bold=True, bg=self.BG).pack(anchor="w")
+        self._label(main, "设置点击速度、次数与位置，使用全局快捷键控制。",
+                    fg=self.SUB, font_size=9, bg=self.BG).pack(anchor="w", pady=(4, 17))
+
+        settings = self._card(main)
+        self._label(settings, "01  点击速度和频率", font_size=11, bold=True).pack(anchor="w", pady=(0, 9))
+        line1 = tk.Frame(settings, bg=self.WHITE)
+        line1.pack(fill="x")
+        self.mode_combo = ttk.Combobox(
+            line1, textvariable=self.mode_var, state="readonly", width=19,
+            values=["每秒点击次数", "点击间隔（毫秒）"], font=("Microsoft YaHei UI", 10)
+        )
+        self.mode_combo.pack(side="left", padx=(0, 12))
+        self.mode_combo.bind("<<ComboboxSelected>>", self._switch_speed_mode)
+        self.speed_entry = self._entry(line1, self.speed_var, 11)
+        self.speed_entry.pack(side="left", ipady=5)
+        self.speed_var.trace_add("write", lambda *_: self._on_speed_changed())
+        self._label(settings, "可切换每秒次数或毫秒间隔；两者是同一速度的不同表示。",
+                    font_size=9, fg=self.SUB).pack(anchor="w", pady=(9, 0))
+        tk.Label(settings, textvariable=self.hint_var, font=("Microsoft YaHei UI", 9),
+                 fg=self.BLUE, bg=self.WHITE, anchor="w").pack(anchor="w", pady=(3, 0))
+
+        options = self._card(main)
+        self._label(options, "02  点击选项", font_size=11, bold=True).pack(anchor="w", pady=(0, 10))
+        opts1 = tk.Frame(options, bg=self.WHITE)
+        opts1.pack(fill="x")
+        left = tk.Frame(opts1, bg=self.WHITE)
+        right = tk.Frame(opts1, bg=self.WHITE)
+        left.pack(side="left", fill="x", expand=True)
+        right.pack(side="left", fill="x", expand=True)
+        self._label(left, "鼠标按键", fg=self.SUB, font_size=9).pack(anchor="w", pady=(0, 5))
+        ttk.Combobox(left, textvariable=self.button_var, state="readonly", width=17,
+                     values=list(BUTTON_FLAGS), font=("Microsoft YaHei UI", 10)).pack(anchor="w")
+        self._label(right, "总点击次数（0 = 无限）", fg=self.SUB, font_size=9).pack(anchor="w", pady=(0, 5))
+        self._entry(right, self.count_var, 15).pack(anchor="w", ipady=4)
+        delayrow = tk.Frame(options, bg=self.WHITE)
+        delayrow.pack(fill="x", pady=(14, 0))
+        self._label(delayrow, "启动前等待（秒）", fg=self.SUB, font_size=9).pack(side="left", padx=(0, 12))
+        self._entry(delayrow, self.delay_var, 8).pack(side="left", ipady=4)
+        self._label(delayrow, "用于将鼠标移到目标位置", fg=self.SUB, font_size=9).pack(side="left", padx=(12, 0))
+
+        location = self._card(main)
+        self._label(location, "03  点击位置", font_size=11, bold=True).pack(anchor="w", pady=(0, 10))
+        self.position_combo = ttk.Combobox(
+            location, textvariable=self.position_var, state="readonly", width=25,
+            values=["跟随鼠标当前位置", "固定屏幕坐标"], font=("Microsoft YaHei UI", 10)
+        )
+        self.position_combo.pack(anchor="w")
+        self.position_combo.bind("<<ComboboxSelected>>", lambda _: self._on_position_changed())
+        xyrow = tk.Frame(location, bg=self.WHITE)
+        xyrow.pack(fill="x", pady=(11, 0))
+        self._label(xyrow, "X", fg=self.SUB).pack(side="left")
+        self.x_entry = self._entry(xyrow, self.x_var, 7)
+        self.x_entry.pack(side="left", padx=(7, 16), ipady=4)
+        self._label(xyrow, "Y", fg=self.SUB).pack(side="left")
+        self.y_entry = self._entry(xyrow, self.y_var, 7)
+        self.y_entry.pack(side="left", padx=(7, 12), ipady=4)
+        self.capture_button = tk.Button(
+            xyrow, text="抓取坐标 F7", command=self._capture_position,
+            font=("Microsoft YaHei UI", 9), bg="#E9EFFD", fg=self.BLUE,
+            activebackground="#DDE7FF", relief="flat", padx=9, pady=6, cursor="hand2"
+        )
+        self.capture_button.pack(side="left")
+
+        control = self._card(main)
+        self._label(control, "04  开始 / 停止", font_size=11, bold=True).pack(anchor="w", pady=(0, 9))
+        actions = tk.Frame(control, bg=self.WHITE)
+        actions.pack(fill="x")
+        self.start_btn = tk.Button(
+            actions, text="▶  开始点击  F6", command=self._start,
+            font=("Microsoft YaHei UI", 11, "bold"), bg=self.BLUE, fg="white",
+            activebackground="#194EC9", activeforeground="white",
+            relief="flat", padx=22, pady=11, cursor="hand2"
+        )
+        self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.stop_btn = tk.Button(
+            actions, text="■  停止  Esc", command=self._stop, state="disabled",
+            font=("Microsoft YaHei UI", 11, "bold"), bg="#E7EAF1", fg=self.RED,
+            activebackground="#D9DDE7", relief="flat", padx=20, pady=11,
+            cursor="hand2"
+        )
+        self.stop_btn.pack(side="left", fill="x", expand=True)
+        tk.Label(control, textvariable=self.state_var, bg=self.WHITE, fg=self.BLUE,
+                 font=("Microsoft YaHei UI", 10, "bold"), anchor="w").pack(anchor="w", pady=(12, 4))
+        tk.Label(control, textvariable=self.stats_var, bg=self.WHITE, fg=self.SUB,
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(anchor="w")
+
+        self._label(main, "F6 开始/停止  ·  F7 获取当前位置  ·  Esc 紧急停止",
+                    font_size=9, fg=self.SUB, bg=self.BG).pack(anchor="w", pady=(0, 0))
+
+    def _switch_speed_mode(self, _event=None):
+        try:
+            old = float(self.speed_var.get().strip())
+            if old > 0:
+                if self.mode_var.get() == "点击间隔（毫秒）":
+                    self.speed_var.set(f"{1000.0 / old:.2f}".rstrip("0").rstrip("."))
+                else:
+                    self.speed_var.set(f"{1000.0 / old:.2f}".rstrip("0").rstrip("."))
+            else:
+                self.speed_var.set("100" if self.mode_var.get() == "点击间隔（毫秒）" else "10")
+        except ValueError:
+            self.speed_var.set("100" if self.mode_var.get() == "点击间隔（毫秒）" else "10")
+        self._on_speed_changed()
+
+    def _on_speed_changed(self):
+        try:
+            speed = float(self.speed_var.get().strip())
+            if speed <= 0 or not speed < float("inf"):
+                raise ValueError
+            if self.mode_var.get() == "每秒点击次数":
+                interval = 1000 / speed
+                self.hint_var.set(f"约每 {interval:g} 毫秒点击一次")
+            else:
+                self.hint_var.set(f"约每秒 {1000 / speed:g} 次点击")
+        except ValueError:
+            self.hint_var.set("请输入大于 0 的有效数字")
+
+    def _on_position_changed(self):
+        state = "normal" if self.position_var.get() == "固定屏幕坐标" else "disabled"
+        self.x_entry.configure(state=state)
+        self.y_entry.configure(state=state)
+
+    def _capture_position(self):
+        try:
+            x, y = cursor_position()
+        except OSError as ex:
+            messagebox.showerror("获取坐标失败", str(ex))
+            return
+        self.x_var.set(str(x))
+        self.y_var.set(str(y))
+        self.position_var.set("固定屏幕坐标")
+        self._on_position_changed()
+        if not self.running:
+            self.state_var.set(f"已记录坐标 ({x}, {y})")
+
+    def _read_options(self):
+        try:
+            val = float(self.speed_var.get().strip())
+            if not (0 < val < float("inf")):
+                raise ValueError
+            interval = (1.0 / val) if self.mode_var.get() == "每秒点击次数" else (val / 1000.0)
+            # Windows 的时钟和输入调度有物理精度上限，太短的间隔不稳定。
+            if interval < 0.005:
+                raise ValueError("最快支持约 5 毫秒间隔（200 次/秒）")
+            count = int(self.count_var.get().strip())
+            if count < 0:
+                raise ValueError("总点击次数不能为负数")
+            delay = float(self.delay_var.get().strip())
+            if not 0 <= delay <= 120 or not delay < float("inf"):
+                raise ValueError("启动等待应在 0 至 120 秒之间")
+            point = None
+            if self.position_var.get() == "固定屏幕坐标":
+                x = int(self.x_var.get().strip())
+                y = int(self.y_var.get().strip())
+                point = (x, y)
+            flags = BUTTON_FLAGS[self.button_var.get()]
+            return interval, count, delay, point, flags
+        except (ValueError, KeyError) as exc:
+            raise ValueError(str(exc) or "输入格式不正确，请检查各项设置") from exc
+
+    def _start(self):
+        if self.running or (self.worker_thread and self.worker_thread.is_alive()):
+            return
+        try:
+            options = self._read_options()
+        except ValueError as exc:
+            messagebox.showwarning("设置有误", str(exc))
+            return
+        self.session_clicks = 0
+        self._update_stats()
+        self.stop_event = threading.Event()
+        self.running = True
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.state_var.set("倒计时中..." if options[2] else "点击中... 按 F6 或 Esc 停止")
+        self.worker_thread = threading.Thread(
+            target=self._click_worker, args=(*options, self.stop_event), daemon=True
+        )
+        self.worker_thread.start()
+
+    def _stop(self):
+        if self.running and self.stop_event is not None:
+            self.stop_event.set()
+            self.state_var.set("正在停止...")
+
+    def _click_worker(self, interval, max_count, delay, point, flags, stop):
+        clicked = 0
+        reason = "已停止"
+        try:
+            # event.wait 可让等待中的停止操作即时生效
+            if delay:
+                if stop.wait(delay):
+                    reason = "已取消"
+                    return
+            next_time = time.perf_counter()
+            last_report = next_time
+            down, up = flags
+            while not stop.is_set():
+                remaining = next_time - time.perf_counter()
+                if remaining > 0 and stop.wait(remaining):
+                    break
+                if stop.is_set():
+                    break
+                if point is not None:
+                    if not user32.SetCursorPos(*point):
+                        raise OSError("无法设置固定鼠标坐标")
+                send_click(down, up)
+                clicked += 1
+                now = time.perf_counter()
+                if now - last_report >= 0.15:
+                    self.ui_events.put(("progress", clicked))
+                    last_report = now
+                if max_count and clicked >= max_count:
+                    reason = "已完成指定次数"
+                    break
+                next_time = max(next_time + interval, now + 0.0001)
+        except Exception as exc:
+            reason = f"点击失败：{exc}"
+        finally:
+            self.ui_events.put(("finished", clicked, reason))
+
+    def _update_stats(self):
+        self.stats_var.set(f"本次 {self.session_clicks:,} 次    |    累计 {self.total_clicks:,} 次")
+
+    def _process_events(self):
+        try:
+            while True:
+                event = self.ui_events.get_nowait()
+                kind = event[0]
+                if kind == "hotkey_toggle":
+                    self._stop() if self.running else self._start()
+                elif kind == "hotkey_capture":
+                    self._capture_position()
+                elif kind == "hotkey_stop":
+                    self._stop()
+                elif kind == "progress":
+                    clicks = event[1]
+                    if clicks > self.session_clicks:
+                        self.total_clicks += clicks - self.session_clicks
+                        self.session_clicks = clicks
+                    self._update_stats()
+                elif kind == "finished":
+                    _, clicks, reason = event
+                    if clicks > self.session_clicks:
+                        self.total_clicks += clicks - self.session_clicks
+                    self.session_clicks = clicks
+                    self._update_stats()
+                    self.running = False
+                    self.start_btn.config(state="normal")
+                    self.stop_btn.config(state="disabled")
+                    self.state_var.set(reason + " · 按 F6 可再次开始")
+        except queue.Empty:
+            pass
+        self.root.after(55, self._process_events)
+
+    def _monitor_hotkeys(self):
+        keys = {VK_F6: "hotkey_toggle", VK_F7: "hotkey_capture", VK_ESCAPE: "hotkey_stop"}
+        previous = {key: False for key in keys}
+        while not self.hotkey_stop.wait(0.045):
+            for vk, name in keys.items():
+                pressed = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+                if pressed and not previous[vk]:
+                    self.ui_events.put((name,))
+                previous[vk] = pressed
+
+    def _on_close(self):
+        self.hotkey_stop.set()
+        if self.stop_event is not None:
+            self.stop_event.set()
+        self.root.destroy()
+
+
+def main():
+    if sys.platform != "win32":
+        print("此版本使用 Windows 鼠标接口，仅支持 Windows 10/11。")
+        return
+    root = tk.Tk()
+    style = ttk.Style(root)
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+    style.configure("TCombobox", padding=5)
+    ClickerApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
